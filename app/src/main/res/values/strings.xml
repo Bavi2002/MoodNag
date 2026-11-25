@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MoodNag</string>
+    <string name="widget_description">Live MoodNag mascot, 7-day streak tracker, and quick add-task launcher.</string>
+</resources>

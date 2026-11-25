@@ -1,0 +1,36 @@
+# ── Gradle build cache & outputs ─────────────────────────────
+.gradle/
+build/
+app/build/
+
+# ── Local machine config (contains SDK path) — NEVER commit ──
+local.properties
+
+# ── Android Studio / IntelliJ IDEA ───────────────────────────
+.idea/
+*.iml
+*.iws
+*.ipr
+captures/
+*.hprof
+
+# ── Kotlin incremental build cache ───────────────────────────
+.kotlin/
+
+# ── Signing keystores — never commit to source control ───────
+*.jks
+*.keystore
+
+# ── Generated / output dirs ──────────────────────────────────
+gen/
+out/
+
+# ── OS junk ──────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# ── Lint / test reports ──────────────────────────────────────
+lint-results*.xml
+app/lint-results*.xml
