@@ -15,12 +15,20 @@ import java.util.Calendar
 class EscalationScheduler(private val context: Context) {
 
     companion object {
-        // 4 collective check-in times per day; final slot (22:30) fires before day ends at midnight.
+        // Progressively more frequent collective check-ins as midnight (12:00 AM) nears.
         val GENERIC_DAILY_SLOTS: List<Pair<Int, Int>> = listOf(
             9 to 0,
-            13 to 30,
-            18 to 0,
-            22 to 30
+            12 to 0,
+            14 to 30,
+            17 to 0,
+            19 to 0,
+            20 to 30,
+            21 to 30,
+            22 to 15,
+            22 to 45,
+            23 to 15,
+            23 to 35,
+            23 to 50
         )
 
         fun computeGenericCheckInTriggerTimesForDay(nowMillis: Long): List<Long> {
@@ -54,33 +62,46 @@ class EscalationScheduler(private val context: Context) {
             return
         }
 
-        val triggerTimes = EscalationCalculator.stageTriggerTimes(task)
         val currentStage = EscalationCalculator.currentStageForTask(task, nowMillis)
-        EscalationStage.entries.forEach { stage ->
-            val targetTime = triggerTimes.getValue(stage)
-            when {
-                targetTime > nowMillis -> {
-                    scheduleSingleAlarm(
-                        taskId = task.id,
-                        stageLevel = stage.level,
-                        requestSlot = stage.level,
-                        triggerAtMillis = targetTime
-                    )
-                }
-                stage == currentStage && stage.level > task.lastTriggeredStage -> {
-                    scheduleSingleAlarm(
-                        taskId = task.id,
-                        stageLevel = stage.level,
-                        requestSlot = stage.level,
-                        triggerAtMillis = nowMillis + 1_500L
-                    )
-                }
+        val checkpoints = EscalationCalculator.reminderTriggerTimes(task)
+        var slotCounter = 0
+
+        if (currentStage != null && currentStage.level > task.lastTriggeredStage) {
+            scheduleSingleAlarm(
+                taskId = task.id,
+                stageLevel = currentStage.level,
+                requestSlot = slotCounter++,
+                triggerAtMillis = nowMillis + 1_500L
+            )
+        }
+
+        checkpoints.forEach { (targetTime, stage) ->
+            if (targetTime > nowMillis + 5_000L && slotCounter < 18) {
+                scheduleSingleAlarm(
+                    taskId = task.id,
+                    stageLevel = stage.level,
+                    requestSlot = slotCounter++,
+                    triggerAtMillis = targetTime
+                )
             }
+        }
+
+        // If task is already past all fixed checkpoints (> +4h overdue), keep nagging every 45 minutes.
+        if (currentStage == EscalationStage.STAGE_3_OVERDUE &&
+            checkpoints.none { it.first > nowMillis + 5_000L } &&
+            slotCounter < 18
+        ) {
+            scheduleSingleAlarm(
+                taskId = task.id,
+                stageLevel = EscalationStage.STAGE_3_OVERDUE.level,
+                requestSlot = slotCounter,
+                triggerAtMillis = nowMillis + 45 * 60_000L
+            )
         }
     }
 
     fun cancelTaskAlarms(taskId: Long) {
-        for (slot in 0..4) {
+        for (slot in 0..19) {
             val pendingIntent = buildAlarmPendingIntent(
                 taskId = taskId,
                 stageLevel = slot.coerceAtMost(3),
@@ -92,6 +113,34 @@ class EscalationScheduler(private val context: Context) {
                 pendingIntent.cancel()
             }
         }
+    }
+
+    fun scheduleFrequentGuiltNudge(
+        intervalMinutes: Int,
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
+        cancelFrequentGuiltNudge()
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = nowMillis + intervalMinutes.coerceIn(15, 240) * 60_000L
+        }
+        val hour = cal.get(Calendar.HOUR_OF_DAY)
+        if (hour < 8 || (hour == 8 && cal.get(Calendar.MINUTE) < 30)) {
+            if (hour >= 0 && cal.timeInMillis > nowMillis) {
+                // Keep quiet overnight between 00:05 and 08:30, then wake up right at 08:30.
+                cal.set(Calendar.HOUR_OF_DAY, 8)
+                cal.set(Calendar.MINUTE, 30)
+                cal.set(Calendar.SECOND, 0)
+                cal.set(Calendar.MILLISECOND, 0)
+            }
+        }
+        val pendingIntent = buildFrequentNudgeIntent(create = true) ?: return
+        scheduleAlarmAt(cal.timeInMillis, pendingIntent)
+    }
+
+    fun cancelFrequentGuiltNudge() {
+        val pendingIntent = buildFrequentNudgeIntent(create = false) ?: return
+        alarmManager.cancel(pendingIntent)
+        pendingIntent.cancel()
     }
 
     fun scheduleGenericDailyCheckIns(
@@ -207,7 +256,7 @@ class EscalationScheduler(private val context: Context) {
         } else {
             PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
         }
-        val base = (taskId.toInt() and 0x00FF_FFFF) * 10
+        val base = (taskId.toInt() and 0x000F_FFFF) * 20
         return PendingIntent.getBroadcast(context, base + requestSlot, intent, flags)
     }
 
@@ -236,5 +285,18 @@ class EscalationScheduler(private val context: Context) {
             PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
         }
         return PendingIntent.getBroadcast(context, 900_001, intent, flags)
+    }
+
+    private fun buildFrequentNudgeIntent(create: Boolean): PendingIntent? {
+        val intent = Intent(context, MoodNagAlarmReceiver::class.java).apply {
+            action = MoodNagAlarmReceiver.ACTION_FREQUENT_GUILT_NUDGE
+            data = "moodnag://alarm/frequent_guilt_nudge".toUri()
+        }
+        val flags = if (create) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        } else {
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        }
+        return PendingIntent.getBroadcast(context, 900_005, intent, flags)
     }
 }

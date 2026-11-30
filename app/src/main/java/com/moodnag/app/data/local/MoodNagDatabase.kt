@@ -35,7 +35,7 @@ interface TaskDao {
     @Query("UPDATE tasks SET isCompleted = 1, completedAtMillis = :completedAtMillis, snoozedUntilMillis = NULL, spawnedNextTaskId = :spawnedNextTaskId WHERE id = :taskId")
     suspend fun markCompleted(taskId: Long, completedAtMillis: Long, spawnedNextTaskId: Long? = null)
 
-    @Query("UPDATE tasks SET isCompleted = 0, completedAtMillis = NULL, spawnedNextTaskId = NULL WHERE id = :taskId")
+    @Query("UPDATE tasks SET isCompleted = 0, completedAtMillis = NULL, spawnedNextTaskId = NULL, snoozedUntilMillis = NULL, lastTriggeredStage = -1 WHERE id = :taskId")
     suspend fun markActive(taskId: Long)
 
     @Query("UPDATE tasks SET snoozedUntilMillis = :snoozedUntilMillis WHERE id = :taskId")

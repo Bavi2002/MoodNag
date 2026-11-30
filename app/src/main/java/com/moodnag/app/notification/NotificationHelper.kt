@@ -33,6 +33,7 @@ class NotificationHelper(private val context: Context) {
         const val CHANNEL_GENERIC = "moodnag_generic"
         private const val GENERIC_NOTIFICATION_ID = 900_010
         private const val STREAK_NOTIFICATION_ID = 900_002
+        private const val GUILT_NUDGE_NOTIFICATION_ID = 900_020
     }
 
     fun ensureChannels() {
@@ -217,10 +218,11 @@ class NotificationHelper(private val context: Context) {
         theme: AppTheme,
         equippedAura: MascotAura = MascotAura.NONE,
         slotIndex: Int,
+        slotHour: Int? = null,
         title: String,
         body: String
     ): Notification {
-        val stage = EscalationCalculator.genericStageForSlot(slotIndex)
+        val stage = EscalationCalculator.genericStageForSlot(slotIndex, slotHour)
         val mood = MascotMood.fromStage(stage)
 
         val openAppIntent = Intent(context, MainActivity::class.java).apply {
@@ -268,14 +270,82 @@ class NotificationHelper(private val context: Context) {
         theme: AppTheme,
         equippedAura: MascotAura = MascotAura.NONE,
         slotIndex: Int,
+        slotHour: Int? = null,
         title: String,
         body: String
     ) {
         if (!canPostNotifications()) return
         ensureChannels()
-        val notification = buildGenericCheckInNotification(persona, theme, equippedAura, slotIndex, title, body)
+        val notification = buildGenericCheckInNotification(persona, theme, equippedAura, slotIndex, slotHour, title, body)
         try {
             NotificationManagerCompat.from(context).notify(GENERIC_NOTIFICATION_ID, notification)
+        } catch (_: SecurityException) {
+            // Ignored gracefully if permission was revoked concurrently.
+        }
+    }
+
+    fun buildFrequentGuiltNudgeNotification(
+        persona: Persona,
+        theme: AppTheme,
+        equippedAura: MascotAura = MascotAura.NONE,
+        mood: MascotMood,
+        title: String,
+        body: String
+    ): Notification {
+        val openAppIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPendingIntent = PendingIntent.getActivity(
+            context,
+            GUILT_NUDGE_NOTIFICATION_ID,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val mascotBitmap = MascotBitmapRenderer.render(
+            mood = mood,
+            theme = theme,
+            persona = persona,
+            equippedAura = equippedAura,
+            widthPx = 192,
+            heightPx = 192
+        )
+        val channelId = if (mood == MascotMood.OVERDUE) CHANNEL_OVERDUE else CHANNEL_GENERIC
+        val accentColor = when (mood) {
+            MascotMood.OVERDUE -> 0xFFEF4444.toInt()
+            MascotMood.URGENT -> 0xFFF97316.toInt()
+            MascotMood.CLOSING_IN -> 0xFFD97706.toInt()
+            else -> 0xFF7C3AED.toInt()
+        }
+        val safeTitle = PersonaCopyEngine.ensureCapitalFirst(title)
+        val safeBody = PersonaCopyEngine.ensureCapitalFirst(body)
+        return NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(R.drawable.ic_notification_nag)
+            .setLargeIcon(mascotBitmap)
+            .setContentTitle(safeTitle)
+            .setContentText(safeBody)
+            .setSubText("${persona.emojiForMood(mood)} ${persona.characterName} • ${mood.label}")
+            .setStyle(NotificationCompat.BigTextStyle().bigText(safeBody))
+            .setColor(accentColor)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(contentPendingIntent)
+            .build()
+    }
+
+    fun showFrequentGuiltNudgeNotification(
+        persona: Persona,
+        theme: AppTheme,
+        equippedAura: MascotAura = MascotAura.NONE,
+        mood: MascotMood,
+        title: String,
+        body: String
+    ) {
+        if (!canPostNotifications()) return
+        ensureChannels()
+        val notification = buildFrequentGuiltNudgeNotification(persona, theme, equippedAura, mood, title, body)
+        try {
+            NotificationManagerCompat.from(context).notify(GUILT_NUDGE_NOTIFICATION_ID, notification)
         } catch (_: SecurityException) {
             // Ignored gracefully if permission was revoked concurrently.
         }

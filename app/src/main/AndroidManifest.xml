@@ -25,6 +25,16 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".QuickAddWidgetActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.MoodNag.QuickAddOverlay"
+            android:windowSoftInputMode="adjustResize|stateVisible" />
+
         <receiver
             android:name=".scheduler.MoodNagAlarmReceiver"
             android:enabled="true"

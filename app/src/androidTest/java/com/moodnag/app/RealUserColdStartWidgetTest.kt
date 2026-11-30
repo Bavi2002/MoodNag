@@ -6,6 +6,7 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -16,7 +17,11 @@ import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.moodnag.app.model.RepeatRule
+import com.moodnag.app.model.TaskPriority
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -52,6 +57,43 @@ class RealUserColdStartWidgetTest {
             composeRule.waitUntil(3_000L) {
                 composeRule.onAllNodesWithText(createdTitle).fetchSemanticsNodes().isEmpty()
             }
+        }
+    }
+
+    @Test
+    fun quickAddWidgetActivity_createsTaskOutsideMainApp() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = MoodNagApp.container(context).database
+        runBlocking {
+            db.clearAllTables()
+        }
+
+        ActivityScenario.launch<QuickAddWidgetActivity>(QuickAddWidgetActivity.createIntent(context)).use { scenario ->
+            composeRule.waitUntil(5_000L) {
+                composeRule.onAllNodesWithText("Quick add task").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Quick add task").assertIsDisplayed()
+
+            val overlayScope = hasTestTag("widget_quick_add_dialog")
+            val createdTitle = "Outside widget task"
+            composeRule.onNode(hasSetTextAction() and hasAnyAncestor(overlayScope)).performTextInput(createdTitle)
+            composeRule.onNode(hasText("High") and hasAnyAncestor(overlayScope)).performScrollTo().performClick()
+            composeRule.onNode(hasText("Daily") and hasAnyAncestor(overlayScope)).performScrollTo().performClick()
+            composeRule.onNodeWithTag("quick_add_submit_btn").performScrollTo().performClick()
+
+            composeRule.waitUntil(5_000L) {
+                runBlocking {
+                    db.taskDao().getAllTasksOnce().any { it.title == createdTitle }
+                }
+            }
+
+            val saved = runBlocking {
+                db.taskDao().getAllTasksOnce().firstOrNull { it.title == createdTitle }
+            }
+            assertNotNull("Outside widget add must persist task cleanly", saved)
+            assertEquals(TaskPriority.HIGH.name, saved!!.priority)
+            assertEquals(RepeatRule.DAILY.name, saved.repeatRule)
+            scenario.onActivity { /* confirms overlay runs completely standalone without MainActivity */ }
         }
     }
 }

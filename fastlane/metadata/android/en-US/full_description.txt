@@ -1,0 +1,33 @@
+MoodNag is a productivity app with a twist — it comes with a cast of animated persona characters whose mood changes based on how well you manage your tasks.
+
+✨ KEY FEATURES
+
+🎭 Mood-Reactive Characters
+Choose from multiple unique personas (Pip, Volt, Zara, Kira, Echo…). Each character reacts emotionally to your task urgency — from cheerful happiness when you're on track, to full meltdown mode when deadlines are ignored.
+
+📋 Smart Task Management
+• Timed tasks with due dates and 3-stage escalating reminders (15 min, 1 hour, overdue)
+• Daily repeating tasks that reset every midnight
+• Generic (anytime-today) tasks with collective end-of-day reminders
+• Goal tasks for long-horizon aspirations
+• Full create, edit, complete, and redo (restore) flow
+
+🔔 Guilt-Driven Notifications
+MoodNag won't let you forget. Notifications escalate in tone and frequency as deadlines approach, using exact remaining time ("1h 23m left" — never vague "about an hour"). The character's mood directly reflects your worst overdue or urgent task.
+
+🔥 7-Day Streak Tracking
+Build a daily completion habit. A 7-day visual streak strip shows which days you completed tasks, with streak-at-risk warnings before midnight.
+
+🏠 Home Screen Widget
+Resizable, responsive Glance widget showing your top 3 priority tasks, character emotion, 7-day streak, and a quick-add button — no need to open the app to log a task.
+
+🎨 Multiple Themes
+Choose from Cyber Chaos, Aurora Dark, and other visually distinct themes that change the entire app and widget colour palette.
+
+🔒 Fully Offline & Private
+No account, no cloud, no analytics. All data stays on your device using Room (SQLite) and DataStore.
+
+PERMISSIONS
+• POST_NOTIFICATIONS — to send task reminders
+• SCHEDULE_EXACT_ALARM — for precise due-time alerts
+• RECEIVE_BOOT_COMPLETED — to reschedule alarms after reboot

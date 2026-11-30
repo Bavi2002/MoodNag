@@ -223,7 +223,8 @@ object StreakCalculator {
         dailyGoal: Int,
         allGenericDoneTodayAfterRedo: Boolean,
         nowMillis: Long,
-        zoneId: ZoneId = ZoneId.systemDefault()
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        undoneWasGeneric: Boolean = false
     ): StreakStatsEntity {
         val today = epochDay(nowMillis, zoneId)
         val completedDay = undoneCompletedAtMillis?.let { epochDay(it, zoneId) }
@@ -269,6 +270,7 @@ object StreakCalculator {
             ).updatedStats
         }
 
+        val preserveStreakAfterRedo = allGenericDoneTodayAfterRedo || (!undoneWasGeneric && wasStreakUnlockedToday)
         var afterStats = baseline
         remainingDoneTodayOnTimeFlags.forEachIndexed { idx, onTime ->
             val isLast = idx == remainingDoneTodayOnTimeFlags.lastIndex
@@ -277,7 +279,7 @@ object StreakCalculator {
                 nowMillis = nowMillis,
                 dailyGoal = dailyGoal,
                 completedOnTime = onTime,
-                allGenericDoneToday = isLast && allGenericDoneTodayAfterRedo,
+                allGenericDoneToday = isLast && preserveStreakAfterRedo,
                 zoneId = zoneId
             ).updatedStats
         }

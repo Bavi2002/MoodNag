@@ -281,6 +281,9 @@ private fun MoodNagRootScreen(
                         AddTaskOutcome.MaxGenericLimitReached -> {
                             showThemedToast("Max 5 tasks without time reached")
                         }
+                        AddTaskOutcome.PastDueDateNotAllowed -> {
+                            showThemedToast("Pick a future date & time")
+                        }
                         AddTaskOutcome.BlankTitle -> Unit
                     }
                 }
@@ -575,8 +578,10 @@ private fun MoodNagRootScreen(
             onDismiss = { showAddSheet = false },
             onSave = { title, dueAtMillis, repeatRule, priority ->
                 viewModel.addTask(title, dueAtMillis, repeatRule, priority) { outcome ->
-                    if (outcome == AddTaskOutcome.MaxGenericLimitReached) {
-                        showThemedToast("Max 5 tasks without time reached")
+                    when (outcome) {
+                        AddTaskOutcome.MaxGenericLimitReached -> showThemedToast("Max 5 tasks without time reached")
+                        AddTaskOutcome.PastDueDateNotAllowed -> showThemedToast("Pick a future date & time")
+                        else -> Unit
                     }
                 }
                 showAddSheet = false
@@ -596,16 +601,16 @@ private fun MoodNagRootScreen(
             initialVoicePriority = voicePriorityDraft,
             onDismiss = { editingTask = null },
             onSave = { title, dueAtMillis, repeatRule, priority ->
-                viewModel.updateTask(currentEdit.id, title, dueAtMillis, repeatRule, priority)
-                editingTask = null
-            },
-            onVoiceInput = { launchVoiceCapture(VoiceTarget.EDITOR) },
-            onNagNow = {
-                viewModel.nudgeTaskNow(currentEdit.id) { body ->
-                    showThemedToast("Sent: $body")
+                viewModel.updateTask(currentEdit.id, title, dueAtMillis, repeatRule, priority) { outcome ->
+                    when (outcome) {
+                        AddTaskOutcome.PastDueDateNotAllowed -> showThemedToast("Pick a future date & time")
+                        AddTaskOutcome.MaxGenericLimitReached -> showThemedToast("Max 5 tasks without time reached")
+                        else -> Unit
+                    }
                 }
                 editingTask = null
-            }
+            },
+            onVoiceInput = { launchVoiceCapture(VoiceTarget.EDITOR) }
         )
     }
 

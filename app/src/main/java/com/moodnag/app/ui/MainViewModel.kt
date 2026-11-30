@@ -113,6 +113,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             persona = bannerPersona,
             mood = worstMood,
             taskTitle = urgentTask?.title,
+            exactRemainingLabel = if (urgentTask != null) {
+                val diff = kotlin.math.abs(EscalationCalculator.effectiveDueMillis(urgentTask) - now)
+                EscalationCalculator.formatExactRemaining(diff)
+            } else {
+                null
+            },
             isGenericOnly = isGenericOnly,
             pendingGenericCount = pendingGenericToday,
             genericSlotIndex = genericSlot,
@@ -260,11 +266,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         title: String,
         dueAtMillis: Long?,
         repeatRule: RepeatRule = RepeatRule.NONE,
-        priority: TaskPriority = TaskPriority.MEDIUM
+        priority: TaskPriority = TaskPriority.MEDIUM,
+        onResult: (AddTaskOutcome) -> Unit = {}
     ) {
         val inferredType = if (dueAtMillis != null) TaskType.TIMED else TaskType.GENERIC
         viewModelScope.launch {
-            repository.updateTask(
+            val outcome = repository.updateTask(
                 taskId = taskId,
                 title = title,
                 dueAtMillis = dueAtMillis,
@@ -273,6 +280,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 priority = priority
             )
             nowTicker.value = System.currentTimeMillis()
+            onResult(outcome)
         }
     }
 
@@ -283,13 +291,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (res == AddTaskOutcome.MaxGenericLimitReached) {
                 onLimitReached()
             }
-        }
-    }
-
-    fun nudgeTaskNow(taskId: Long, onFeedback: (String) -> Unit = {}) {
-        viewModelScope.launch {
-            val body = repository.nudgeTaskNow(taskId)
-            if (!body.isNullOrBlank()) onFeedback(body)
         }
     }
 

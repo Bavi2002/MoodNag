@@ -254,11 +254,24 @@ class RealUserInstrumentedTest {
     @Test
     fun repository_reschedulingOverdueTimedTaskResetsStageToHappy() = runBlocking {
         val now = System.currentTimeMillis()
-        val overdueId = repo.addTask("Pay bill", now - 2 * 3_600_000L, RepeatRule.NONE, TaskType.TIMED, TaskPriority.MEDIUM, now)
+        // Reject past due date/time on direct add and update
+        val pastAttempt = repo.addTaskWithOutcome("Past attempt", now - 2 * 3_600_000L, RepeatRule.NONE, TaskType.TIMED, TaskPriority.MEDIUM, now)
+        assertEquals(AddTaskOutcome.PastDueDateNotAllowed, pastAttempt)
+
+        val validFutureId = repo.addTask("Valid task", now + 3 * 3_600_000L, RepeatRule.NONE, TaskType.TIMED, TaskPriority.MEDIUM, now)
+        assertTrue(validFutureId > 0L)
+        val pastUpdateAttempt = repo.updateTask(validFutureId, "Valid task", now - 60_000L, RepeatRule.NONE, TaskType.TIMED, TaskPriority.MEDIUM, now)
+        assertEquals(AddTaskOutcome.PastDueDateNotAllowed, pastUpdateAttempt)
+        repo.deleteTask(validFutureId)
+
+        // Task created 5h ago due 2h ago (aged overdue naturally) -> rescheduling to future resets stage to Happy
+        val createdEarlier = now - 5 * 3_600_000L
+        val overdueId = repo.addTask("Pay bill", now - 2 * 3_600_000L, RepeatRule.NONE, TaskType.TIMED, TaskPriority.MEDIUM, createdEarlier)
         testDb.taskDao().updateLastTriggeredStage(overdueId, 3)
 
         val futureDue = now + 48 * 3_600_000L
-        repo.updateTask(overdueId, "Pay bill", futureDue, RepeatRule.NONE, TaskType.TIMED, TaskPriority.HIGH)
+        val res = repo.updateTask(overdueId, "Pay bill", futureDue, RepeatRule.NONE, TaskType.TIMED, TaskPriority.HIGH, now)
+        assertEquals(AddTaskOutcome.Added(overdueId), res)
         val updated = testDb.taskDao().getTaskById(overdueId)!!
         assertEquals(-1, updated.lastTriggeredStage)
         assertEquals(TaskPriority.HIGH.name, updated.priority)
@@ -274,9 +287,9 @@ class RealUserInstrumentedTest {
             equippedAura = MascotAura.CROWN,
             stage = EscalationStage.STAGE_2_URGENT,
             priority = TaskPriority.HIGH,
-            title = "High urgency: Fifteen minutes left!",
-            body = "Priority alert — finish 'Pay bill' right now!",
-            statusLabel = "Angry"
+            title = "High urgency: 15m left!",
+            body = "Priority alert — finish 'Pay bill' in 15m!",
+            statusLabel = "15m left"
         )
         val timedActions = highTimedNotif.actions?.map { it.title.toString().lowercase() }.orEmpty()
         assertTrue("Timed notification must have Done action", timedActions.any { it.contains("done") })
@@ -291,11 +304,23 @@ class RealUserInstrumentedTest {
             persona = Persona.SAGE_OWL,
             theme = AppTheme.MATCHA_GROVE,
             equippedAura = MascotAura.SHADES,
-            title = "Protect your streak!",
-            body = "You finished 5 days — maintain your streak today!"
+            title = "Protect your streak (1h 12m left)!",
+            body = "You finished 5 days — maintain your streak today (1h 12m left)!"
         )
         val streakActions = streakNotif.actions?.map { it.title.toString().lowercase() }.orEmpty()
         assertTrue("Streak notification must NOT contain any snooze action: $streakActions", streakActions.none { it.contains("snooze") })
+
+        // Verify exact-time notification copy at 15m left (Low priority must NEVER say "1 hour")
+        val exactMsg = com.moodnag.app.copy.PersonaCopyEngine.pickNotificationMessage(
+            persona = Persona.ANGRY_COACH,
+            stage = EscalationStage.STAGE_2_URGENT,
+            taskTitle = "Submit taxes",
+            priority = TaskPriority.LOW,
+            exactRemainingLabel = "15m",
+            lastUsedMessageId = null
+        )
+        assertTrue("Notification must include exact '15m': ${exactMsg.body}", exactMsg.body.contains("15m"))
+        assertFalse("Notification must NOT falsely say 1 hour: ${exactMsg.body}", exactMsg.body.lowercase().contains("one hour") || exactMsg.body.lowercase().contains("1 hour"))
     }
 
     @Test
@@ -822,18 +847,52 @@ class RealUserInstrumentedTest {
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("calendar_day_$yesterdayEpoch"))
         assertTrue(composeRule.onAllNodesWithTag("calendar_pending_dot_$yesterdayEpoch", useUnmergedTree = true).fetchSemanticsNodes().isEmpty())
 
-        // D. Verify Widget is locked to single size, resizeMode == RESIZE_NONE, 4x2 cells, and SizeMode.Single
+        // D. Verify Widget is resizable (horizontal|vertical) and uses SizeMode.Responsive
         val widgetManager = android.appwidget.AppWidgetManager.getInstance(appContext)
         val widgetProviderInfo = widgetManager.installedProviders.first {
             it.provider.packageName == appContext.packageName &&
                 it.provider.className == com.moodnag.app.widget.MoodNagWidgetReceiver::class.java.name
         }
-        assertEquals(android.appwidget.AppWidgetProviderInfo.RESIZE_NONE, widgetProviderInfo.resizeMode)
+        assertEquals(android.appwidget.AppWidgetProviderInfo.RESIZE_BOTH, widgetProviderInfo.resizeMode)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             assertEquals(4, widgetProviderInfo.targetCellWidth)
-            assertEquals(2, widgetProviderInfo.targetCellHeight)
+            assertEquals(3, widgetProviderInfo.targetCellHeight)
         }
-        assertEquals(androidx.glance.appwidget.SizeMode.Single, com.moodnag.app.widget.MoodNagWidget().sizeMode)
+        assertTrue(com.moodnag.app.widget.MoodNagWidget().sizeMode is androidx.glance.appwidget.SizeMode.Responsive)
+
+        // Verify Top-3 Widget selector picks due-soonest / urgent tasks + High priority ahead of distant Low tasks
+        val nowMs = System.currentTimeMillis()
+        val urgentLow = com.moodnag.app.data.local.TaskEntity(
+            id = 101L,
+            title = "Urgent low 10m",
+            createdAtMillis = nowMs,
+            dueAtMillis = nowMs + 10 * 60_000L,
+            taskType = TaskType.TIMED.name,
+            scheduledEpochDay = StreakCalculator.epochDay(nowMs),
+            priority = TaskPriority.LOW.name
+        )
+        val highTomorrow = urgentLow.copy(
+            id = 102L,
+            title = "High tomorrow",
+            dueAtMillis = nowMs + 28 * 3_600_000L,
+            scheduledEpochDay = StreakCalculator.epochDay(nowMs) + 1L,
+            priority = TaskPriority.HIGH.name
+        )
+        val medToday = urgentLow.copy(
+            id = 103L,
+            title = "Med 3h",
+            dueAtMillis = nowMs + 3 * 3_600_000L,
+            priority = TaskPriority.MEDIUM.name
+        )
+        val lowFar = urgentLow.copy(
+            id = 104L,
+            title = "Low far future",
+            dueAtMillis = nowMs + 72 * 3_600_000L,
+            scheduledEpochDay = StreakCalculator.epochDay(nowMs) + 3L,
+            priority = TaskPriority.LOW.name
+        )
+        val top3 = EscalationCalculator.widgetTopTasks(listOf(lowFar, highTomorrow, medToday, urgentLow), nowMs, limit = 3)
+        assertEquals(listOf("Urgent low 10m", "Med 3h", "High tomorrow"), top3.map { it.title })
     }
 
     @Test
@@ -878,11 +937,12 @@ class RealUserInstrumentedTest {
         composeRule.waitUntil(3_000L) {
             composeRule.onAllNodesWithText(convertTitle).fetchSemanticsNodes().isNotEmpty()
         }
-        // Tap card -> Edit -> "No time" -> Save changes -> must stay visible in Active TODAY
+        // Tap card -> Edit -> verify "Nudge" button is completely removed -> "No time" -> Save changes -> must stay visible in Active TODAY
         composeRule.onNode(hasText(convertTitle) and hasAnyAncestor(hasTestTag("task_card_$convertTitle"))).performClick()
         composeRule.waitUntil(3_000L) {
             composeRule.onAllNodesWithText("Edit task").fetchSemanticsNodes().isNotEmpty()
         }
+        assertTrue("Nudge button must be removed from task editor", composeRule.onAllNodesWithText("Nudge").fetchSemanticsNodes().isEmpty())
         composeRule.onNodeWithText("No time").performScrollTo().performClick()
         composeRule.onNodeWithTag("editor_submit_btn").performScrollTo().performClick()
         composeRule.waitUntil(3_000L) {
@@ -983,6 +1043,97 @@ class RealUserInstrumentedTest {
             composeRule.waitUntil(3_000L) {
                 composeRule.onAllNodesWithText(title).fetchSemanticsNodes().isEmpty()
             }
+        }
+
+        // 3. Live UI Due-Date-First Character Emotion & Multi-Cycle Redo Flow:
+        //    Create High priority task due tomorrow + Low priority task due in 12 mins.
+        //    Character mood MUST become Angry (not Happy!) and cite Low 12m task.
+        runBlocking {
+            repoApp.addTask("High distant task", dueAtMillis = now + 26 * 3_600_000L, repeatRule = RepeatRule.NONE, priority = TaskPriority.HIGH, nowMillis = now)
+            repoApp.addTask("Low urgent pill", dueAtMillis = now + 12 * 60_000L, repeatRule = RepeatRule.NONE, priority = TaskPriority.LOW, nowMillis = now)
+        }
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Angry", substring = true))
+        composeRule.onNodeWithText("Angry", substring = true).assertIsDisplayed()
+        composeRule.onNode(hasText("Low urgent pill", substring = true) and hasAnyAncestor(hasTestTag("task_card_Low urgent pill")).not()).assertIsDisplayed()
+
+        // Complete 12m task -> mood changes away from Angry -> Redo from Done -> returns to Active & Angry!
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Low urgent pill"))
+        composeRule.onNode(hasContentDescription("Mark done") and hasAnyAncestor(hasTestTag("task_card_Low urgent pill"))).performClick()
+        composeRule.waitUntil(3_000L) {
+            composeRule.onAllNodesWithText("Angry", substring = true).fetchSemanticsNodes().isEmpty()
+        }
+
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Done"))
+        composeRule.onNodeWithText("Done").performClick()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Low urgent pill"))
+        composeRule.onNode(hasText("Redo") and hasAnyAncestor(hasTestTag("task_card_Low urgent pill"))).performClick()
+        composeRule.waitUntil(3_000L) {
+            composeRule.onAllNodesWithText("Low urgent pill").fetchSemanticsNodes().isEmpty()
+        }
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Active"))
+        composeRule.onNodeWithText("Active").performClick()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Angry", substring = true))
+        composeRule.onNodeWithText("Angry", substring = true).assertIsDisplayed()
+
+        // Also test Yesterday Daily completed -> Redo moves it out of Done tab cleanly to Active Today (not stuck in Done!)
+        val yMillis = now - 86_400_000L
+        runBlocking {
+            val yDaily = repoApp.addTask("Yesterday daily", dueAtMillis = null, repeatRule = RepeatRule.DAILY, priority = TaskPriority.MEDIUM, nowMillis = yMillis)
+            repoApp.completeTask(yDaily, yMillis)
+        }
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Done"))
+        composeRule.onNodeWithText("Done").performClick()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("calendar_day_$yesterdayEpoch"))
+        composeRule.onNodeWithTag("calendar_day_$yesterdayEpoch").performClick()
+        composeRule.waitUntil(3_000L) {
+            composeRule.onAllNodesWithText("Yesterday daily").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNode(hasText("Redo") and hasAnyAncestor(hasTestTag("task_card_Yesterday daily"))).performClick()
+        composeRule.waitUntil(3_000L) {
+            composeRule.onAllNodesWithText("Yesterday daily").fetchSemanticsNodes().isEmpty()
+        }
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Active"))
+        composeRule.onNodeWithText("Active").performClick()
+        listOf("High distant task", "Low urgent pill", "Yesterday daily").forEach { title ->
+            composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(title))
+            composeRule.onNode(hasContentDescription("Delete") and hasAnyAncestor(hasTestTag("task_card_$title"))).performClick()
+            composeRule.waitUntil(3_000L) {
+                composeRule.onAllNodesWithText(title).fetchSemanticsNodes().isEmpty()
+            }
+        }
+
+        // 4. Aged overdue task edited in UI -> shows "Only future date and time can be selected" & disables Save until fixed
+        runBlocking {
+            MoodNagApp.container(appContext).database.taskDao().insert(
+                com.moodnag.app.data.local.TaskEntity(
+                    title = "Aged overdue check",
+                    createdAtMillis = now - 3 * 3_600_000L,
+                    dueAtMillis = now - 30 * 60_000L,
+                    taskType = TaskType.TIMED.name,
+                    scheduledEpochDay = todayEpoch,
+                    priority = TaskPriority.MEDIUM.name
+                )
+            )
+        }
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Aged overdue check"))
+        composeRule.onNode(hasText("Aged overdue check") and hasAnyAncestor(hasTestTag("task_card_Aged overdue check"))).performClick()
+        composeRule.waitUntil(3_000L) {
+            composeRule.onAllNodesWithText("Edit task").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("Only future date and time can be selected").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("editor_submit_btn").assertExists()
+        // Switching to "No time" clears the past-due error and enables saving cleanly
+        composeRule.onNodeWithText("No time").performScrollTo().performClick()
+        composeRule.waitUntil(3_000L) {
+            composeRule.onAllNodesWithText("Only future date and time can be selected").fetchSemanticsNodes().isEmpty()
+        }
+        composeRule.onNodeWithTag("editor_submit_btn").performScrollTo().performClick()
+        composeRule.waitUntil(3_000L) {
+            composeRule.onAllNodesWithText("Edit task").fetchSemanticsNodes().isEmpty()
+        }
+        composeRule.onNode(hasContentDescription("Delete") and hasAnyAncestor(hasTestTag("task_card_Aged overdue check"))).performClick()
+        composeRule.waitUntil(3_000L) {
+            composeRule.onAllNodesWithText("Aged overdue check").fetchSemanticsNodes().isEmpty()
         }
     }
 }

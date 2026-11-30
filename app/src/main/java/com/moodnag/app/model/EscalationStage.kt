@@ -84,11 +84,10 @@ object EscalationCalculator {
     fun stageTriggerTimes(task: TaskEntity): Map<EscalationStage, Long> {
         val due = task.dueAtMillis ?: return emptyMap()
         val priority = TaskPriority.fromNameOrDefault(task.priority)
-        // High priority alerts even earlier before due; Low priority keeps a slightly gentler window.
+        // High priority alerts slightly earlier; Medium/Low never delay past canonical due windows.
         val leadMultiplier = when (priority) {
             TaskPriority.HIGH -> 1.25
-            TaskPriority.MEDIUM -> 1.0
-            TaskPriority.LOW -> 0.75
+            TaskPriority.MEDIUM, TaskPriority.LOW -> 1.0
         }
         return mapOf(
             EscalationStage.STAGE_0_HEADS_UP to (due - (HEADS_UP_LEAD_MS * leadMultiplier).toLong()),
@@ -99,11 +98,73 @@ object EscalationCalculator {
     }
 
     /**
+     * Progressively denser checkpoint alarms as due time approaches and repeats after due.
+     */
+    fun reminderTriggerTimes(task: TaskEntity): List<Pair<Long, EscalationStage>> {
+        val due = task.dueAtMillis ?: return emptyList()
+        val priority = TaskPriority.fromNameOrDefault(task.priority)
+        val triggers = mutableListOf<Pair<Long, EscalationStage>>()
+
+        if (priority == TaskPriority.HIGH) {
+            triggers += (due - (225 * 60_000L)) to EscalationStage.STAGE_0_HEADS_UP
+            triggers += (due - (75 * 60_000L)) to EscalationStage.STAGE_1_CLOSING_IN
+            triggers += (due - (20 * 60_000L)) to EscalationStage.STAGE_2_URGENT
+        }
+        triggers += (due - 180 * 60_000L) to EscalationStage.STAGE_0_HEADS_UP
+        triggers += (due - 120 * 60_000L) to EscalationStage.STAGE_0_HEADS_UP
+        triggers += (due - 60 * 60_000L) to EscalationStage.STAGE_1_CLOSING_IN
+        triggers += (due - 40 * 60_000L) to EscalationStage.STAGE_1_CLOSING_IN
+        triggers += (due - 25 * 60_000L) to EscalationStage.STAGE_1_CLOSING_IN
+        triggers += (due - 15 * 60_000L) to EscalationStage.STAGE_2_URGENT
+        triggers += (due - 10 * 60_000L) to EscalationStage.STAGE_2_URGENT
+        triggers += (due - 5 * 60_000L) to EscalationStage.STAGE_2_URGENT
+        triggers += (due - 2 * 60_000L) to EscalationStage.STAGE_2_URGENT
+        triggers += due to EscalationStage.STAGE_3_OVERDUE
+        triggers += (due + 15 * 60_000L) to EscalationStage.STAGE_3_OVERDUE
+        triggers += (due + 45 * 60_000L) to EscalationStage.STAGE_3_OVERDUE
+        triggers += (due + 120 * 60_000L) to EscalationStage.STAGE_3_OVERDUE
+        triggers += (due + 240 * 60_000L) to EscalationStage.STAGE_3_OVERDUE
+
+        return triggers
+            .distinctBy { it.first }
+            .sortedBy { it.first }
+    }
+
+    /**
+     * Returns midnight (12:00 AM of the next calendar day) for the given [epochDay].
+     */
+    fun endOfEpochDayMillis(epochDay: Long): Long {
+        val nextDay = java.time.LocalDate.ofEpochDay(epochDay + 1L)
+        return Calendar.getInstance().apply {
+            set(nextDay.year, nextDay.monthValue - 1, nextDay.dayOfMonth, 0, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+    }
+
+    /**
+     * Effective due timestamp for urgency and emotion comparison:
+     * - Timed task -> its explicit dueAtMillis
+     * - Generic task -> 12:00 AM (end of its scheduled day)
+     */
+    fun effectiveDueMillis(task: TaskEntity): Long {
+        val type = TaskType.fromNameOrDefault(task.taskType)
+        if (type == TaskType.TIMED && task.dueAtMillis != null) {
+            return task.dueAtMillis
+        }
+        val scheduledDay = if (task.scheduledEpochDay > 0L) {
+            task.scheduledEpochDay
+        } else {
+            StreakCalculator.epochDay(task.createdAtMillis)
+        }
+        return endOfEpochDayMillis(scheduledDay)
+    }
+
+    /**
      * Evaluates escalation stage:
      * - Generic tasks do NOT display per-card intermediate stages like "Closing in" on task rows
      *   (returns null for today's generic tasks; only past-day uncompleted generic is OVERDUE).
-     *   End-of-day generic urgency is evaluated collectively via genericStageForTimeOfDay / 4x slots.
-     * - Timed tasks escalate across 3 before-due stages and 1 after-due stage.
+     *   End-of-day generic urgency is evaluated collectively via genericStageForTimeOfDay (due = 12:00 AM).
+     * - Timed tasks escalate across 3 before-due stages and 1 after-due stage based on due time first.
      */
     fun currentStageForTask(task: TaskEntity, nowMillis: Long): EscalationStage? {
         if (task.isCompleted) return null
@@ -139,7 +200,30 @@ object EscalationCalculator {
     }
 
     /**
-     * Internal day-is-due mood for pending generic daily tasks (used in banner & 4x/day alerts).
+     * Effective stage used for mascot emotion and urgency ranking across BOTH timed and generic tasks.
+     * Generic tasks treat 12:00 AM (end of today) as their deadline.
+     */
+    fun moodStageForTask(task: TaskEntity, nowMillis: Long): EscalationStage? {
+        if (task.isCompleted) return null
+        val type = TaskType.fromNameOrDefault(task.taskType)
+        if (type == TaskType.GENERIC) {
+            val todayEpoch = StreakCalculator.epochDay(nowMillis)
+            val scheduledDay = if (task.scheduledEpochDay > 0L) {
+                task.scheduledEpochDay
+            } else {
+                StreakCalculator.epochDay(task.createdAtMillis)
+            }
+            return if (todayEpoch > scheduledDay) {
+                EscalationStage.STAGE_3_OVERDUE
+            } else {
+                genericStageForTimeOfDay(nowMillis)
+            }
+        }
+        return currentStageForTask(task, nowMillis)
+    }
+
+    /**
+     * Internal day-is-due mood for pending generic daily tasks (due at 12:00 AM midnight).
      */
     fun genericStageForTimeOfDay(nowMillis: Long): EscalationStage? {
         val cal = Calendar.getInstance().apply { timeInMillis = nowMillis }
@@ -152,10 +236,25 @@ object EscalationCalculator {
         }
     }
 
-    fun genericStageForSlot(slotIndex: Int): EscalationStage = when (slotIndex) {
-        0 -> EscalationStage.STAGE_0_HEADS_UP
-        1 -> EscalationStage.STAGE_1_CLOSING_IN
-        else -> EscalationStage.STAGE_2_URGENT
+    fun genericStageForTimeLeftMillis(timeUntilMidnightMillis: Long): EscalationStage = when {
+        timeUntilMidnightMillis <= 6 * 3_600_000L -> EscalationStage.STAGE_2_URGENT
+        timeUntilMidnightMillis <= 10 * 3_600_000L + 30 * 60_000L -> EscalationStage.STAGE_1_CLOSING_IN
+        else -> EscalationStage.STAGE_0_HEADS_UP
+    }
+
+    fun genericStageForSlot(slotIndex: Int, slotHour: Int? = null): EscalationStage {
+        if (slotHour != null) {
+            return when {
+                slotHour >= 18 -> EscalationStage.STAGE_2_URGENT
+                slotHour >= 13 -> EscalationStage.STAGE_1_CLOSING_IN
+                else -> EscalationStage.STAGE_0_HEADS_UP
+            }
+        }
+        return when {
+            slotIndex >= 4 -> EscalationStage.STAGE_2_URGENT
+            slotIndex >= 2 -> EscalationStage.STAGE_1_CLOSING_IN
+            else -> EscalationStage.STAGE_0_HEADS_UP
+        }
     }
 
     /**
@@ -172,23 +271,78 @@ object EscalationCalculator {
     fun worstMood(tasks: List<TaskEntity>, nowMillis: Long): MascotMood {
         val todayEpoch = StreakCalculator.epochDay(nowMillis)
         val pending = tasks.filter { isVisibleForActiveToday(it, todayEpoch) }
-        val timedStage = pending
+        val maxStage = pending
             .asSequence()
-            .mapNotNull { currentStageForTask(it, nowMillis) }
+            .mapNotNull { moodStageForTask(it, nowMillis) }
             .maxByOrNull { it.level }
-
-        val hasGenericToday = pending.any {
-            TaskType.fromNameOrDefault(it.taskType) == TaskType.GENERIC && it.scheduledEpochDay <= todayEpoch
-        }
-        val genericEveningStage = if (hasGenericToday) genericStageForTimeOfDay(nowMillis) else null
-
-        val maxStage = listOfNotNull(timedStage, genericEveningStage).maxByOrNull { it.level }
         return MascotMood.fromStage(maxStage)
     }
 
     fun mostUrgentPendingTask(tasks: List<TaskEntity>, nowMillis: Long): TaskEntity? {
         val todayEpoch = StreakCalculator.epochDay(nowMillis)
-        return sortByPriority(tasks.filter { isVisibleForActiveToday(it, todayEpoch) }, nowMillis).firstOrNull()
+        return sortByUrgencyThenPriority(
+            tasks = tasks.filter { isVisibleForActiveToday(it, todayEpoch) },
+            nowMillis = nowMillis
+        ).firstOrNull()
+    }
+
+    /**
+     * Ranks tasks by due-date urgency first, then priority:
+     * 1. Escalated stage (>= STAGE_1_CLOSING_IN or STAGE_3_OVERDUE) first, soonest dueAt/midnight first.
+     * 2. Same-day / within-24h due tasks ranked before distant future tasks, soonest effectiveDueMillis first.
+     * 3. High > Medium > Low priority breaks ties and orders non-imminent / distant tasks.
+     */
+    fun sortByUrgencyThenPriority(
+        tasks: List<TaskEntity>,
+        nowMillis: Long
+    ): List<TaskEntity> {
+        val nearHorizonMillis = nowMillis + 24 * 3_600_000L
+        return tasks.sortedWith(
+            Comparator { a, b ->
+                val stageA = moodStageForTask(a, nowMillis)?.level ?: -1
+                val stageB = moodStageForTask(b, nowMillis)?.level ?: -1
+                val dueA = effectiveDueMillis(a)
+                val dueB = effectiveDueMillis(b)
+                val prioA = TaskPriority.fromNameOrDefault(a.priority).level
+                val prioB = TaskPriority.fromNameOrDefault(b.priority).level
+
+                // Escalated closing-in / urgent / overdue (>= STAGE_1) always dominates character emotion
+                val urgentTierA = stageA >= EscalationStage.STAGE_1_CLOSING_IN.level
+                val urgentTierB = stageB >= EscalationStage.STAGE_1_CLOSING_IN.level
+                if (urgentTierA != urgentTierB) return@Comparator if (urgentTierA) -1 else 1
+                if (urgentTierA && urgentTierB) {
+                    if (stageA != stageB) return@Comparator stageB.compareTo(stageA)
+                    if (dueA != dueB) return@Comparator dueA.compareTo(dueB)
+                    if (prioA != prioB) return@Comparator prioB.compareTo(prioA)
+                    return@Comparator b.id.compareTo(a.id)
+                }
+
+                // Due within 24h (including timed today or generic tonight midnight) ranks ahead of distant tasks
+                val nearA = dueA <= nearHorizonMillis
+                val nearB = dueB <= nearHorizonMillis
+                if (nearA != nearB) return@Comparator if (nearA) -1 else 1
+                if (nearA && nearB) {
+                    if (dueA != dueB) return@Comparator dueA.compareTo(dueB)
+                    if (prioA != prioB) return@Comparator prioB.compareTo(prioA)
+                    return@Comparator b.id.compareTo(a.id)
+                }
+
+                // Distant tasks: Priority first, then sooner due date
+                if (prioA != prioB) return@Comparator prioB.compareTo(prioA)
+                if (dueA != dueB) return@Comparator dueA.compareTo(dueB)
+                b.id.compareTo(a.id)
+            }
+        )
+    }
+
+    fun widgetTopTasks(
+        tasks: List<TaskEntity>,
+        nowMillis: Long,
+        limit: Int = 3
+    ): List<TaskEntity> {
+        val todayEpoch = StreakCalculator.epochDay(nowMillis)
+        val pending = tasks.filter { isVisibleForActiveToday(it, todayEpoch) }
+        return sortByUrgencyThenPriority(pending, nowMillis).take(limit)
     }
 
     /**
@@ -225,8 +379,7 @@ object EscalationCalculator {
         todayEpochDay: Long
     ): Long? {
         if (rule != RepeatRule.DAILY) return null
-        val nextDay = maxOf(currentEpochDay + 1L, todayEpochDay + 1L)
-        return nextDay
+        return maxOf(currentEpochDay + 1L, todayEpochDay + 1L)
     }
 
     /**
@@ -252,20 +405,23 @@ object EscalationCalculator {
 
         val diffMs = task.dueAtMillis - nowMillis
         return if (diffMs >= 0L) {
-            "Due in ${formatDurationShort(diffMs)}"
+            "Due in ${formatExactRemaining(diffMs)}"
         } else {
-            "Overdue ${formatDurationShort(-diffMs)}"
+            "Overdue ${formatExactRemaining(-diffMs)}"
         }
     }
 
-    fun formatDurationShort(durationMs: Long): String {
-        val totalSeconds = (durationMs / 1000L).coerceAtLeast(0L)
+    /**
+     * Formats exact duration without rounding minutes/hours (e.g. "15m", "14m 42s", "1h 15m", "42m").
+     */
+    fun formatExactRemaining(durationMs: Long): String {
+        val totalSeconds = ((durationMs + 500L) / 1000L).coerceAtLeast(0L)
         return when {
             totalSeconds < 60L -> "${totalSeconds}s"
             totalSeconds < 3600L -> {
                 val mins = totalSeconds / 60L
                 val secs = totalSeconds % 60L
-                if (mins < 5L && secs > 0L) "${mins}m ${secs}s" else "${mins}m"
+                if (secs > 0L) "${mins}m ${secs}s" else "${mins}m"
             }
             totalSeconds < 86400L -> {
                 val hrs = totalSeconds / 3600L
@@ -275,8 +431,15 @@ object EscalationCalculator {
             else -> {
                 val days = totalSeconds / 86400L
                 val hrs = (totalSeconds % 86400L) / 3600L
-                if (hrs > 0L) "${days}d ${hrs}h" else "${days}d"
+                val mins = (totalSeconds % 3600L) / 60L
+                buildString {
+                    append("${days}d")
+                    if (hrs > 0L) append(" ${hrs}h")
+                    if (mins > 0L && hrs == 0L) append(" ${mins}m")
+                }
             }
         }
     }
+
+    fun formatDurationShort(durationMs: Long): String = formatExactRemaining(durationMs)
 }

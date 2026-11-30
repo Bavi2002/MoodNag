@@ -56,7 +56,10 @@ class RealUserApplicationTest {
     }
 
     private fun startsWithCapitalLetter(text: String): Boolean {
-        val firstLetter = text.firstOrNull { it.isLetter() } ?: return false
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        if (trimmed[0].isDigit()) return true
+        val firstLetter = trimmed.firstOrNull { it.isLetter() } ?: return false
         return firstLetter.isUpperCase()
     }
 
@@ -87,7 +90,8 @@ class RealUserApplicationTest {
         assertEquals(EscalationStage.STAGE_3_OVERDUE, EscalationCalculator.currentStageForTask(mediumTask, dueAt + 60 * 60_000L))
         assertEquals(MascotMood.OVERDUE, EscalationCalculator.worstMood(listOf(mediumTask), dueAt + 300 * 60_000L))
 
-        // High priority notifies earlier (1.25x = 225m / 75m / 18.75m), Low notifies later (0.75x = 135m / 45m / 11.25m)
+        // High priority notifies slightly earlier (1.25x = 225m / 75m / 18.75m),
+        // while Low/Medium NEVER delay past canonical due windows (180m / 60m / 15m -> Low at 15m IS Angry!)
         val highTask = mediumTask.copy(priority = TaskPriority.HIGH.name)
         val lowTask = mediumTask.copy(priority = TaskPriority.LOW.name)
         val checkAt200m = dueAt - 200 * 60_000L
@@ -95,7 +99,29 @@ class RealUserApplicationTest {
         assertNull(EscalationCalculator.currentStageForTask(lowTask, checkAt200m))
         val checkAt15m = dueAt - 15 * 60_000L
         assertEquals(EscalationStage.STAGE_2_URGENT, EscalationCalculator.currentStageForTask(highTask, checkAt15m))
-        assertEquals(EscalationStage.STAGE_1_CLOSING_IN, EscalationCalculator.currentStageForTask(lowTask, checkAt15m))
+        assertEquals(EscalationStage.STAGE_2_URGENT, EscalationCalculator.currentStageForTask(lowTask, checkAt15m))
+
+        // Due-date-first emotion: Low-priority task ending in 12m overrides High-priority task due tomorrow
+        val now = localTimeMillis(hour = 10, minute = 0)
+        val highTomorrow = TaskEntity(
+            id = 88L,
+            title = "Quarterly deck",
+            createdAtMillis = now,
+            dueAtMillis = now + 26 * 3_600_000L,
+            taskType = TaskType.TIMED.name,
+            priority = TaskPriority.HIGH.name
+        )
+        val lowClosingIn = TaskEntity(
+            id = 89L,
+            title = "Water plants",
+            createdAtMillis = now,
+            dueAtMillis = now + 12 * 60_000L,
+            taskType = TaskType.TIMED.name,
+            priority = TaskPriority.LOW.name
+        )
+        val pendingPair = listOf(highTomorrow, lowClosingIn)
+        assertEquals(MascotMood.URGENT, EscalationCalculator.worstMood(pendingPair, now))
+        assertEquals("Water plants", EscalationCalculator.mostUrgentPendingTask(pendingPair, now)?.title)
 
         // Completed task returns Happy
         assertEquals(MascotMood.HAPPY, EscalationCalculator.worstMood(listOf(mediumTask.copy(isCompleted = true)), dueAt + 300 * 60_000L))
@@ -117,7 +143,8 @@ class RealUserApplicationTest {
             createdAtMillis = morning,
             dueAtMillis = null,
             taskType = TaskType.GENERIC.name,
-            scheduledEpochDay = todayEpoch
+            scheduledEpochDay = todayEpoch,
+            priority = TaskPriority.LOW.name
         )
 
         // Same-day generic card stays clean without per-card "Closing in" label
@@ -127,13 +154,24 @@ class RealUserApplicationTest {
         assertEquals("", EscalationCalculator.formatRelativeDue(generic, morning))
         assertEquals(EscalationStage.STAGE_3_OVERDUE, EscalationCalculator.currentStageForTask(generic, nextDay))
 
-        // Collective mood & 4x daily slot schedule escalate toward angry before midnight
+        // Generic due date is midnight (12:00 AM tonight): at 10 PM it beats High task due 3 days away
+        val highFuture = TaskEntity(
+            id = 13L,
+            title = "Long project",
+            createdAtMillis = morning,
+            dueAtMillis = lateNight + 72 * 3_600_000L,
+            taskType = TaskType.TIMED.name,
+            priority = TaskPriority.HIGH.name
+        )
+        assertEquals("Brush teeth", EscalationCalculator.mostUrgentPendingTask(listOf(highFuture, generic), lateNight)?.title)
+        assertEquals(MascotMood.URGENT, EscalationCalculator.worstMood(listOf(highFuture, generic), lateNight))
+
+        // Collective mood & progressive evening slots escalate toward angry before 12:00 AM
         assertEquals(EscalationStage.STAGE_0_HEADS_UP, EscalationCalculator.genericStageForTimeOfDay(morning))
         assertEquals(EscalationStage.STAGE_1_CLOSING_IN, EscalationCalculator.genericStageForTimeOfDay(afternoon))
         assertEquals(EscalationStage.STAGE_2_URGENT, EscalationCalculator.genericStageForTimeOfDay(evening))
-        assertEquals(MascotMood.URGENT, EscalationCalculator.worstMood(listOf(generic), lateNight))
-        assertEquals(EscalationStage.STAGE_2_URGENT, EscalationCalculator.genericStageForSlot(2))
-        assertEquals(EscalationStage.STAGE_2_URGENT, EscalationCalculator.genericStageForSlot(3))
+        assertEquals(EscalationStage.STAGE_2_URGENT, EscalationCalculator.genericStageForSlot(4, 19))
+        assertEquals(EscalationStage.STAGE_2_URGENT, EscalationCalculator.genericStageForSlot(11, 23))
     }
 
     @Test
@@ -320,21 +358,31 @@ class RealUserApplicationTest {
     }
 
     @Test
-    fun genericWorkflow_fourDailySlotsEndBeforeMidnightAndCommonCopyOmitsTaskTitles() {
+    fun genericWorkflow_rampingMidnightSlotsAndExactTimeWithoutTaskNames() {
         val dayStart = localTimeMillis(hour = 0, minute = 5)
         val slots = EscalationScheduler.computeGenericCheckInTriggerTimesForDay(dayStart)
 
-        assertEquals(4, slots.size)
+        assertTrue("Expected denser ramping schedule before midnight", slots.size >= 8)
         assertTrue(slots.zipWithNext().all { (a, b) -> a < b })
+        // Evening slots become progressively denser than daytime gaps
+        val afternoonGap = slots[2] - slots[1]
+        val finalGap = slots.last() - slots[slots.lastIndex - 1]
+        assertTrue("Evening intervals must tighten before 12:00 AM", finalGap < afternoonGap)
 
         val endOfDay = localTimeMillis(hour = 23, minute = 59)
         assertTrue(slots.last() <= endOfDay)
 
         for (persona in Persona.entries) {
-            for (slot in 0..3) {
-                val msg = PersonaCopyEngine.pickGenericCheckInNotification(persona, pendingGenericCount = 3, slotIndex = slot)
+            for (slot in listOf(0, 3, 6, 11)) {
+                val msg = PersonaCopyEngine.pickGenericCheckInNotification(
+                    persona = persona,
+                    pendingGenericCount = 3,
+                    slotIndex = slot,
+                    timeLeftTodayLabel = "15m"
+                )
                 assertTrue(startsWithCapitalLetter(msg.title))
                 assertTrue(startsWithCapitalLetter(msg.body))
+                assertTrue("Generic notification must include exact time left today", msg.body.contains("15m") || msg.title.contains("15m"))
                 assertFalse(msg.body.contains("Brush teeth"))
             }
         }
@@ -468,7 +516,7 @@ class RealUserApplicationTest {
         assertEquals(115 + 5 + 25 + 30, afterG2.diamonds)
         assertEquals(1, afterG2.streakShields)
 
-        // Redo Task 2 -> streak rolls back from 3 to 2, todayCompleted = 1, exact 60 diamonds + shield removed
+        // Redo Task 2 (Generic) -> streak rolls back from 3 to 2, todayCompleted = 1, exact 60 diamonds + shield removed
         val afterRedoG2 = StreakCalculator.rollbackCompletionWithTodayHistory(
             current = afterG2,
             undoneCompletedAtMillis = today + 60_000L,
@@ -477,7 +525,8 @@ class RealUserApplicationTest {
             dailyGoal = 2,
             allGenericDoneTodayAfterRedo = false,
             nowMillis = today + 120_000L,
-            zoneId = zone
+            zoneId = zone,
+            undoneWasGeneric = true
         )
         assertEquals(1, StreakCalculator.effectiveTodayCompleted(afterRedoG2, today, zone))
         assertEquals(2, afterRedoG2.currentStreak)
@@ -494,7 +543,8 @@ class RealUserApplicationTest {
             dailyGoal = 2,
             allGenericDoneTodayAfterRedo = false,
             nowMillis = today + 180_000L,
-            zoneId = zone
+            zoneId = zone,
+            undoneWasGeneric = true
         )
         assertEquals(0, StreakCalculator.effectiveTodayCompleted(afterRedoG1, today, zone))
         assertEquals(2, afterRedoG1.currentStreak)
@@ -503,7 +553,13 @@ class RealUserApplicationTest {
     }
 
     @Test
-    fun copyAndLabels_priorityCalibratedUnpredictableAndSentenceCaseOnly() {
+    fun copyAndLabels_exactRemainingTimeNeverRoundedAndFrequentGuiltVariety() {
+        // Exact remaining time formatting never rounds 15m -> 1h or 42m -> 1h
+        assertEquals("15m", EscalationCalculator.formatExactRemaining(15 * 60_000L))
+        assertEquals("42m", EscalationCalculator.formatExactRemaining(42 * 60_000L))
+        assertEquals("1h 23m", EscalationCalculator.formatExactRemaining(83 * 60_000L))
+        assertEquals("14m 30s", EscalationCalculator.formatExactRemaining(14 * 60_000L + 30_000L))
+
         val random = Random(42)
         for (persona in Persona.entries) {
             for (stage in EscalationStage.entries) {
@@ -517,6 +573,7 @@ class RealUserApplicationTest {
                             stage = stage,
                             taskTitle = "water the plants",
                             priority = priority,
+                            exactRemainingLabel = "15m",
                             lastUsedMessageId = lastId,
                             recentMessageIds = recent.takeLast(20),
                             random = random
@@ -526,6 +583,8 @@ class RealUserApplicationTest {
                         assertFalse(isAllCapsShouting(msg.title))
                         assertFalse(isAllCapsShouting(msg.body))
                         assertTrue(msg.body.contains("Water the plants"))
+                        assertTrue("Notification with 15m remaining must state exact '15m': ${msg.body}", msg.body.contains("15m"))
+                        assertFalse("Notification with 15m remaining must NOT falsely say 1 hour: ${msg.body}", msg.body.lowercase().contains("one hour") || msg.body.lowercase().contains("1 hour"))
                         assertNotEquals(lastId, msg.id)
                         lastId = msg.id
                         recent.add(msg.id)
@@ -535,12 +594,41 @@ class RealUserApplicationTest {
                 }
             }
 
-            val streakMsg = PersonaCopyEngine.pickStreakReminderNotification(persona, streakDays = 4, pendingCount = 2)
+            // Frequent guilt & streak nudges vary without repeats and cite exact remaining time
+            val nudgeBodies = mutableSetOf<String>()
+            var lastNudgeId: String? = null
+            val recentNudges = mutableListOf<String>()
+            repeat(6) {
+                val nudge = PersonaCopyEngine.pickFrequentGuiltNudge(
+                    persona = persona,
+                    pendingCount = 3,
+                    soonestTaskTitle = "Pay bill",
+                    soonestRemainingLabel = "15m",
+                    soonestIsOverdue = false,
+                    timeLeftTodayLabel = "2h 15m",
+                    streakDays = 4,
+                    todayCompleted = 0,
+                    lastUsedMessageId = lastNudgeId,
+                    recentMessageIds = recentNudges.toList(),
+                    random = random
+                )
+                assertNotEquals(lastNudgeId, nudge.id)
+                assertTrue(startsWithCapitalLetter(nudge.title))
+                assertTrue(startsWithCapitalLetter(nudge.body))
+                assertTrue("Frequent guilt nudge must cite exact remaining time: ${nudge.body}", nudge.body.contains("15m") || nudge.body.contains("2h 15m"))
+                lastNudgeId = nudge.id
+                recentNudges.add(nudge.id)
+                nudgeBodies.add(nudge.body)
+            }
+            assertTrue("Expected at least 5 distinct guilt nudges for $persona", nudgeBodies.size >= 5)
+
+            val streakMsg = PersonaCopyEngine.pickStreakReminderNotification(persona, streakDays = 4, pendingCount = 2, timeLeftTodayLabel = "1h 12m")
             assertTrue(startsWithCapitalLetter(streakMsg.title))
             assertTrue(startsWithCapitalLetter(streakMsg.body))
+            assertTrue(streakMsg.body.contains("1h 12m"))
 
             for (mood in MascotMood.entries) {
-                val quote = PersonaCopyEngine.pickStatusQuote(persona, mood, "pay bill", streakAtRiskDays = 3, todayCompleted = 0)
+                val quote = PersonaCopyEngine.pickStatusQuote(persona, mood, "pay bill", exactRemainingLabel = "15m", streakAtRiskDays = 3, todayCompleted = 0)
                 assertTrue(startsWithCapitalLetter(quote))
                 assertFalse(isAllCapsShouting(quote))
             }

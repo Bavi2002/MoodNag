@@ -34,3 +34,9 @@ Thumbs.db
 # ── Lint / test reports ──────────────────────────────────────
 lint-results*.xml
 app/lint-results*.xml
+
+# ── Signed APK outputs at root (CI builds these) ─────────────
+MoodNag-signed.apk
+MoodNag-signed.apk.idsig
+MoodNag-v*.apk
+MoodNag-v*.apk.idsig

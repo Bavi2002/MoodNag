@@ -29,6 +29,7 @@ sealed interface AddTaskOutcome {
     data class Added(val taskId: Long) : AddTaskOutcome
     data object BlankTitle : AddTaskOutcome
     data object MaxGenericLimitReached : AddTaskOutcome
+    data object PastDueDateNotAllowed : AddTaskOutcome
 }
 
 class MoodNagRepository(
@@ -90,6 +91,10 @@ class MoodNagRepository(
         } else {
             rawDue
         }
+        // Only block past due for non-repeating tasks; daily tasks re-align each day
+        if (repeatRule == RepeatRule.NONE && effectiveDue != null && effectiveDue <= nowMillis) {
+            return AddTaskOutcome.PastDueDateNotAllowed
+        }
         val scheduledDay = effectiveDue?.let { StreakCalculator.epochDay(it) } ?: todayEpoch
 
         if (effectiveType == TaskType.GENERIC) {
@@ -113,6 +118,7 @@ class MoodNagRepository(
         val persisted = task.copy(id = id)
         scheduler.scheduleTaskEscalations(persisted, nowMillis)
         rescheduleGenericNotifications(nowMillis)
+        rescheduleFrequentNudge(nowMillis)
         refreshWidgets()
         return AddTaskOutcome.Added(id)
     }
@@ -221,6 +227,7 @@ class MoodNagRepository(
         scheduler.cancelTaskAlarms(taskId)
         notificationHelper.cancelTaskNotification(taskId)
         rescheduleGenericNotifications(nowMillis)
+        rescheduleFrequentNudge(nowMillis)
         refreshWidgets()
         return outcomeMsg
     }
@@ -243,23 +250,31 @@ class MoodNagRepository(
         taskDao.markActive(taskId)
 
         val refreshedAfterActive = taskDao.getTaskById(taskId)
-        if (refreshedAfterActive != null &&
-            RepeatRule.fromNameOrDefault(refreshedAfterActive.repeatRule) == RepeatRule.DAILY &&
-            refreshedAfterActive.scheduledEpochDay > today
-        ) {
-            val alignedDue = refreshedAfterActive.dueAtMillis?.let {
-                EscalationCalculator.alignTimestampToEpochDay(it, today)
+        val allAfterActive = taskDao.getAllTasksOnce()
+        if (refreshedAfterActive != null && RepeatRule.fromNameOrDefault(refreshedAfterActive.repeatRule) == RepeatRule.DAILY) {
+            val needsAlign = refreshedAfterActive.scheduledEpochDay != today
+            val duplicateTodayExists = allAfterActive.any {
+                it.id != taskId &&
+                    RepeatRule.fromNameOrDefault(it.repeatRule) == RepeatRule.DAILY &&
+                    it.scheduledEpochDay == today &&
+                    it.title.equals(refreshedAfterActive.title, ignoreCase = true) &&
+                    it.taskType == refreshedAfterActive.taskType
             }
-            taskDao.updateDetails(
-                taskId = taskId,
-                title = refreshedAfterActive.title,
-                dueAtMillis = alignedDue,
-                personaOverride = null,
-                repeatRule = refreshedAfterActive.repeatRule,
-                taskType = refreshedAfterActive.taskType,
-                scheduledEpochDay = today,
-                priority = refreshedAfterActive.priority
-            )
+            if (needsAlign && !duplicateTodayExists) {
+                val alignedDue = refreshedAfterActive.dueAtMillis?.let {
+                    EscalationCalculator.alignTimestampToEpochDay(it, today)
+                }
+                taskDao.updateDetails(
+                    taskId = taskId,
+                    title = refreshedAfterActive.title,
+                    dueAtMillis = alignedDue,
+                    personaOverride = null,
+                    repeatRule = refreshedAfterActive.repeatRule,
+                    taskType = refreshedAfterActive.taskType,
+                    scheduledEpochDay = today,
+                    priority = refreshedAfterActive.priority
+                )
+            }
         }
 
         val prefs = preferencesManager.getPreferencesOnce()
@@ -274,6 +289,7 @@ class MoodNagRepository(
             doneTask.dueAtMillis == null || (doneTask.completedAtMillis ?: nowMillis) <= doneTask.dueAtMillis
         }
         val undoneWasOnTime = task.dueAtMillis == null || (task.completedAtMillis ?: nowMillis) <= task.dueAtMillis
+        val undoneWasGeneric = TaskType.fromNameOrDefault(task.taskType) == TaskType.GENERIC
         val allGenericDoneTodayAfterRedo = allTasks.none {
             !it.isCompleted &&
                 TaskType.fromNameOrDefault(it.taskType) == TaskType.GENERIC &&
@@ -288,13 +304,15 @@ class MoodNagRepository(
             remainingDoneTodayOnTimeFlags = remainingOnTimeFlags,
             dailyGoal = prefs.dailyGoal,
             allGenericDoneTodayAfterRedo = allGenericDoneTodayAfterRedo,
-            nowMillis = nowMillis
+            nowMillis = nowMillis,
+            undoneWasGeneric = undoneWasGeneric
         )
         streakDao.upsert(rolledBack)
 
         val refreshed = taskDao.getTaskById(taskId) ?: return
         scheduler.scheduleTaskEscalations(refreshed, nowMillis)
         rescheduleGenericNotifications(nowMillis)
+        rescheduleFrequentNudge(nowMillis)
         refreshWidgets()
     }
 
@@ -315,6 +333,7 @@ class MoodNagRepository(
         notificationHelper.cancelTaskNotification(taskId)
         taskDao.deleteById(taskId)
         rescheduleGenericNotifications(now)
+        rescheduleFrequentNudge(now)
         refreshWidgets()
     }
 
@@ -324,14 +343,15 @@ class MoodNagRepository(
         dueAtMillis: Long?,
         repeatRule: RepeatRule = RepeatRule.NONE,
         taskType: TaskType = if (dueAtMillis != null) TaskType.TIMED else TaskType.GENERIC,
-        priority: TaskPriority = TaskPriority.MEDIUM
-    ) {
+        priority: TaskPriority = TaskPriority.MEDIUM,
+        nowMillis: Long = System.currentTimeMillis()
+    ): AddTaskOutcome {
         val cleaned = VoiceTaskParser.cleanAndCapitalize(title).ifEmpty {
             PersonaCopyEngine.ensureCapitalFirst(title)
         }
-        if (cleaned.isEmpty()) return
-        val existing = taskDao.getTaskById(taskId) ?: return
-        val now = System.currentTimeMillis()
+        if (cleaned.isEmpty()) return AddTaskOutcome.BlankTitle
+        val existing = taskDao.getTaskById(taskId) ?: return AddTaskOutcome.BlankTitle
+        val now = nowMillis
         val today = StreakCalculator.epochDay(now)
         val effectiveType = if (dueAtMillis != null) TaskType.TIMED else taskType
         val rawDue = if (effectiveType == TaskType.TIMED) {
@@ -344,12 +364,23 @@ class MoodNagRepository(
         } else {
             rawDue
         }
+        // Only block past due for non-repeating tasks; daily tasks re-align each day
+        if (repeatRule == RepeatRule.NONE && effectiveDue != null && effectiveDue <= now) {
+            return AddTaskOutcome.PastDueDateNotAllowed
+        }
         val scheduledDay = when {
             effectiveDue != null -> StreakCalculator.epochDay(effectiveDue)
             effectiveType == TaskType.GENERIC && existing.scheduledEpochDay > today -> today
             repeatRule == RepeatRule.DAILY -> today
             existing.scheduledEpochDay > 0L -> existing.scheduledEpochDay
             else -> today
+        }
+        if (effectiveType == TaskType.GENERIC) {
+            val wasGenericOnSameDay = TaskType.fromNameOrDefault(existing.taskType) == TaskType.GENERIC &&
+                existing.scheduledEpochDay == scheduledDay
+            if (!wasGenericOnSameDay && taskDao.countGenericTasksForDay(scheduledDay) >= StreakCalculator.MAX_GENERIC_PER_DAY) {
+                return AddTaskOutcome.MaxGenericLimitReached
+            }
         }
 
         taskDao.updateDetails(
@@ -379,7 +410,9 @@ class MoodNagRepository(
             scheduler.cancelTaskAlarms(taskId)
         }
         rescheduleGenericNotifications(now)
+        rescheduleFrequentNudge(now)
         refreshWidgets()
+        return AddTaskOutcome.Added(taskId)
     }
 
     suspend fun processDailyRollover(nowMillis: Long = System.currentTimeMillis()) {
@@ -570,6 +603,13 @@ class MoodNagRepository(
             ?: stage
 
         val priority = TaskPriority.fromNameOrDefault(task.priority)
+        val dueAt = task.dueAtMillis
+        val exactRemaining = if (dueAt != null) {
+            EscalationCalculator.formatExactRemaining(kotlin.math.abs(dueAt - now))
+        } else {
+            "soon"
+        }
+
         taskDao.updateLastTriggeredStage(taskId, effectiveStage.level)
         fireNotificationWithAntiRepetition(
             taskId = task.id,
@@ -579,8 +619,18 @@ class MoodNagRepository(
             equippedAura = equippedAura,
             stage = effectiveStage,
             priority = priority,
-            statusLabel = effectiveStage.shortLabel
+            exactRemainingLabel = exactRemaining,
+            statusLabel = if (dueAt != null) {
+                if (now >= dueAt) "Overdue $exactRemaining" else "$exactRemaining left"
+            } else {
+                effectiveStage.shortLabel
+            }
         )
+        preferencesManager.recordAnyNagPosted(now)
+        if (effectiveStage == EscalationStage.STAGE_3_OVERDUE) {
+            scheduler.scheduleTaskEscalations(task.copy(lastTriggeredStage = effectiveStage.level), now)
+        }
+        rescheduleFrequentNudge(now)
         refreshWidgets()
     }
 
@@ -595,22 +645,33 @@ class MoodNagRepository(
         }
         if (pendingGeneric.isNotEmpty()) {
             val hasHigh = pendingGeneric.any { TaskPriority.fromNameOrDefault(it.priority) == TaskPriority.HIGH }
+            val timeLeftToday = EscalationCalculator.endOfEpochDayMillis(today) - now
+            val exactLeftLabel = EscalationCalculator.formatExactRemaining(timeLeftToday)
+            val bucket = "GENERIC_${prefs.selectedPersona.name}"
             val msg = PersonaCopyEngine.pickGenericCheckInNotification(
                 persona = prefs.selectedPersona,
                 pendingGenericCount = pendingGeneric.size,
                 slotIndex = slotIndex,
-                hasHighPriority = hasHigh
+                timeLeftTodayLabel = exactLeftLabel,
+                hasHighPriority = hasHigh,
+                lastUsedMessageId = preferencesManager.getLastSpecialMessageId(bucket),
+                recentMessageIds = preferencesManager.getRecentSpecialMessageIds(bucket)
             )
+            preferencesManager.recordSpecialMessageId(bucket, msg.id)
+            val slotHour = EscalationScheduler.GENERIC_DAILY_SLOTS.getOrNull(slotIndex)?.first
             notificationHelper.showGenericCheckInNotification(
                 persona = prefs.selectedPersona,
                 theme = prefs.selectedTheme,
                 equippedAura = equippedAura,
                 slotIndex = slotIndex,
+                slotHour = slotHour,
                 title = msg.title,
                 body = msg.body
             )
+            preferencesManager.recordAnyNagPosted(now)
         }
         rescheduleGenericNotifications(now)
+        rescheduleFrequentNudge(now)
     }
 
     suspend fun handleDailyStreakReminder() {
@@ -630,11 +691,15 @@ class MoodNagRepository(
             (stats.lastCompletedEpochDay == today && todayCompleted > 0 && pendingGenericToday == 0)
 
         if (!streakSecuredToday || todayCompleted == 0 || pendingGenericToday > 0) {
+            val exactLeft = EscalationCalculator.formatExactRemaining(
+                EscalationCalculator.endOfEpochDayMillis(today) - now
+            )
             val msg = PersonaCopyEngine.pickStreakReminderNotification(
                 persona = prefs.selectedPersona,
                 streakDays = effectiveStreak,
                 pendingCount = pendingCount,
-                longestStreak = stats.longestStreak
+                longestStreak = stats.longestStreak,
+                timeLeftTodayLabel = exactLeft
             )
             notificationHelper.showStreakReminderNotification(
                 persona = prefs.selectedPersona,
@@ -643,30 +708,65 @@ class MoodNagRepository(
                 title = msg.title,
                 body = msg.body
             )
+            preferencesManager.recordAnyNagPosted(now)
         }
         scheduler.scheduleDailyStreakReminder(STREAK_REMINDER_FIXED_HOUR, now)
     }
 
-    suspend fun nudgeTaskNow(taskId: Long): String? {
+    suspend fun handleFrequentGuiltNudge() {
         val now = System.currentTimeMillis()
-        val task = taskDao.getTaskById(taskId) ?: return null
+        val lastPosted = preferencesManager.getLastAnyNagMillis()
+        if (now - lastPosted < 8 * 60_000L) {
+            rescheduleFrequentNudge(now)
+            return
+        }
+
+        val today = StreakCalculator.epochDay(now)
         val prefs = preferencesManager.getPreferencesOnce()
         val stats = streakDao.getStatsOnce() ?: StreakStatsEntity()
-        val equippedAura = MascotAura.fromNameOrDefault(stats.equippedAura)
-        val stage = EscalationCalculator.currentStageForTask(task, now) ?: EscalationStage.STAGE_0_HEADS_UP
-        val priority = TaskPriority.fromNameOrDefault(task.priority)
-        val msg = fireNotificationWithAntiRepetition(
-            taskId = task.id,
-            taskTitle = task.title,
+        val allTasks = taskDao.getAllTasksOnce()
+        val pendingToday = allTasks.filter { EscalationCalculator.isVisibleForActiveToday(it, today) }
+        val effectiveStreak = StreakCalculator.effectiveStreak(stats, now)
+        val todayCompleted = StreakCalculator.effectiveTodayCompleted(stats, now)
+        val worstMood = EscalationCalculator.worstMood(allTasks, now)
+
+        val imminentTimed = EscalationCalculator.sortByUrgencyThenPriority(
+            pendingToday.filter { TaskType.fromNameOrDefault(it.taskType) == TaskType.TIMED && it.dueAtMillis != null },
+            now
+        ).firstOrNull()
+        val soonestDue = imminentTimed?.dueAtMillis
+        val soonestIsOverdue = soonestDue != null && now >= soonestDue
+        val soonestLabel = soonestDue?.let {
+            EscalationCalculator.formatExactRemaining(kotlin.math.abs(it - now))
+        }
+        val timeLeftToday = EscalationCalculator.formatExactRemaining(
+            EscalationCalculator.endOfEpochDayMillis(today) - now
+        )
+
+        val bucket = "NUDGE_${prefs.selectedPersona.name}"
+        val msg = PersonaCopyEngine.pickFrequentGuiltNudge(
+            persona = prefs.selectedPersona,
+            pendingCount = pendingToday.size,
+            soonestTaskTitle = imminentTimed?.title,
+            soonestRemainingLabel = soonestLabel,
+            soonestIsOverdue = soonestIsOverdue,
+            timeLeftTodayLabel = timeLeftToday,
+            streakDays = effectiveStreak,
+            todayCompleted = todayCompleted,
+            lastUsedMessageId = preferencesManager.getLastSpecialMessageId(bucket),
+            recentMessageIds = preferencesManager.getRecentSpecialMessageIds(bucket)
+        )
+        preferencesManager.recordSpecialMessageId(bucket, msg.id)
+        notificationHelper.showFrequentGuiltNudgeNotification(
             persona = prefs.selectedPersona,
             theme = prefs.selectedTheme,
-            equippedAura = equippedAura,
-            stage = stage,
-            priority = priority,
-            statusLabel = stage.shortLabel
+            equippedAura = MascotAura.fromNameOrDefault(stats.equippedAura),
+            mood = worstMood,
+            title = msg.title,
+            body = msg.body
         )
-        refreshWidgets()
-        return msg.body
+        preferencesManager.recordAnyNagPosted(now)
+        rescheduleFrequentNudge(now)
     }
 
     suspend fun rescheduleAllPendingAlarms() {
@@ -677,6 +777,7 @@ class MoodNagRepository(
         }
         rescheduleGenericNotifications(now)
         scheduler.scheduleDailyStreakReminder(STREAK_REMINDER_FIXED_HOUR, now)
+        rescheduleFrequentNudge(now)
         refreshWidgets()
     }
 
@@ -686,6 +787,26 @@ class MoodNagRepository(
             TaskType.fromNameOrDefault(it.taskType) == TaskType.GENERIC && it.scheduledEpochDay <= today
         }
         scheduler.scheduleGenericDailyCheckIns(hasPendingGeneric, nowMillis)
+    }
+
+    private suspend fun rescheduleFrequentNudge(nowMillis: Long) {
+        val today = StreakCalculator.epochDay(nowMillis)
+        val allTasks = taskDao.getAllTasksOnce()
+        val stats = streakDao.getStatsOnce() ?: StreakStatsEntity()
+        val mood = EscalationCalculator.worstMood(allTasks, nowMillis)
+        val todayDone = StreakCalculator.effectiveTodayCompleted(stats, nowMillis)
+        val pendingCount = allTasks.count { EscalationCalculator.isVisibleForActiveToday(it, today) }
+        val cal = java.util.Calendar.getInstance().apply { timeInMillis = nowMillis }
+        val hour = cal.get(java.util.Calendar.HOUR_OF_DAY)
+
+        val intervalMinutes = when {
+            hour >= 22 && (pendingCount > 0 || todayDone == 0) -> 25
+            mood == com.moodnag.app.model.MascotMood.OVERDUE || mood == com.moodnag.app.model.MascotMood.URGENT -> 35
+            hour >= 19 && (pendingCount > 0 || todayDone == 0) -> 45
+            pendingCount > 0 || todayDone == 0 -> 60
+            else -> 90
+        }
+        scheduler.scheduleFrequentGuiltNudge(intervalMinutes, nowMillis)
     }
 
     suspend fun setSelectedTheme(theme: AppTheme) {
@@ -712,6 +833,7 @@ class MoodNagRepository(
         equippedAura: MascotAura,
         stage: EscalationStage,
         priority: TaskPriority,
+        exactRemainingLabel: String = "soon",
         statusLabel: String
     ) = run {
         val lastId = preferencesManager.getLastMessageId(persona, stage)
@@ -721,6 +843,7 @@ class MoodNagRepository(
             stage = stage,
             taskTitle = taskTitle,
             priority = priority,
+            exactRemainingLabel = exactRemainingLabel,
             lastUsedMessageId = lastId,
             recentMessageIds = recentIds
         )

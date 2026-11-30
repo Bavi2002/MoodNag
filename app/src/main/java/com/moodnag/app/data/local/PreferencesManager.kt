@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.moodnag.app.model.AppTheme
@@ -28,6 +29,7 @@ class PreferencesManager(private val context: Context) {
         val SELECTED_PERSONA = stringPreferencesKey("selected_persona")
         val SELECTED_THEME = stringPreferencesKey("selected_theme")
         val DAILY_GOAL = intPreferencesKey("daily_goal")
+        val LAST_ANY_NAG_MILLIS = longPreferencesKey("last_any_nag_millis")
     }
 
     private fun lastMessageKey(persona: Persona, stage: EscalationStage) =
@@ -35,6 +37,12 @@ class PreferencesManager(private val context: Context) {
 
     private fun recentMessagesKey(persona: Persona, stage: EscalationStage) =
         stringPreferencesKey("recent_msgs_${persona.name}_${stage.level}")
+
+    private fun lastSpecialKey(bucket: String) =
+        stringPreferencesKey("last_special_$bucket")
+
+    private fun recentSpecialKey(bucket: String) =
+        stringPreferencesKey("recent_special_$bucket")
 
     val preferencesFlow: Flow<UserPreferences> = context.moodNagDataStore.data.map { prefs ->
         UserPreferences(
@@ -73,8 +81,36 @@ class PreferencesManager(private val context: Context) {
         context.moodNagDataStore.edit { prefs ->
             prefs[lastKey] = messageId
             val existing = prefs[recentKey].orEmpty().split(',').filter { it.isNotBlank() && it != messageId }
-            val updated = (listOf(messageId) + existing).take(20)
+            val updated = (listOf(messageId) + existing).take(32)
             prefs[recentKey] = updated.joinToString(",")
         }
+    }
+
+    suspend fun getLastSpecialMessageId(bucket: String): String? {
+        return context.moodNagDataStore.data.first()[lastSpecialKey(bucket)]
+    }
+
+    suspend fun getRecentSpecialMessageIds(bucket: String): List<String> {
+        val raw = context.moodNagDataStore.data.first()[recentSpecialKey(bucket)].orEmpty()
+        return raw.split(',').filter { it.isNotBlank() }
+    }
+
+    suspend fun recordSpecialMessageId(bucket: String, messageId: String) {
+        val lastKey = lastSpecialKey(bucket)
+        val recentKey = recentSpecialKey(bucket)
+        context.moodNagDataStore.edit { prefs ->
+            prefs[lastKey] = messageId
+            val existing = prefs[recentKey].orEmpty().split(',').filter { it.isNotBlank() && it != messageId }
+            val updated = (listOf(messageId) + existing).take(40)
+            prefs[recentKey] = updated.joinToString(",")
+        }
+    }
+
+    suspend fun getLastAnyNagMillis(): Long {
+        return context.moodNagDataStore.data.first()[Keys.LAST_ANY_NAG_MILLIS] ?: 0L
+    }
+
+    suspend fun recordAnyNagPosted(nowMillis: Long) {
+        context.moodNagDataStore.edit { it[Keys.LAST_ANY_NAG_MILLIS] = nowMillis }
     }
 }

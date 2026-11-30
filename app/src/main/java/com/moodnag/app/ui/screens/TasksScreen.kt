@@ -35,7 +35,6 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -51,6 +50,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SelectableDates
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
@@ -149,21 +149,12 @@ fun TasksScreen(
         uiState.pendingTasks.filter { it.id !in carryoverIds }
     }
 
-    val calendarTasksByDay = remember(uiState.tasks, uiState.todayEpochDay) {
+    val calendarTasksByDay = remember(uiState.tasks) {
         val map = mutableMapOf<Long, MutableList<TaskEntity>>()
         uiState.tasks.forEach { task ->
             if (task.isCompleted) {
                 val doneDay = StreakCalculator.epochDay(task.completedAtMillis ?: task.createdAtMillis)
                 map.getOrPut(doneDay) { mutableListOf() }.add(task)
-            } else {
-                val taskDay = when {
-                    task.scheduledEpochDay > 0L -> task.scheduledEpochDay
-                    task.dueAtMillis != null -> StreakCalculator.epochDay(task.dueAtMillis)
-                    else -> StreakCalculator.epochDay(task.createdAtMillis)
-                }
-                if (taskDay < uiState.todayEpochDay) {
-                    map.getOrPut(taskDay) { mutableListOf() }.add(task)
-                }
             }
         }
         map
@@ -1111,8 +1102,7 @@ fun TaskEditorBottomSheet(
     initialVoicePriority: TaskPriority? = null,
     onDismiss: () -> Unit,
     onSave: (title: String, dueAtMillis: Long?, repeatRule: RepeatRule, priority: TaskPriority) -> Unit,
-    onVoiceInput: () -> Unit,
-    onNagNow: (() -> Unit)? = null
+    onVoiceInput: () -> Unit
 ) {
     val spec = LocalMoodNagThemeSpec.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1143,11 +1133,24 @@ fun TaskEditorBottomSheet(
     var showTimePicker by remember { mutableStateOf(false) }
     var pickedDateMillis by remember { mutableLongStateOf(customDueMillis ?: (System.currentTimeMillis() + 60 * 60_000L)) }
 
+    val nowSnapshot = remember(customDueMillis, repeatRule, showTimePicker, showDatePicker) {
+        System.currentTimeMillis()
+    }
+    val previewResolvedDue = if (repeatRule == RepeatRule.DAILY && customDueMillis != null) {
+        EscalationCalculator.alignTimestampToEpochDay(
+            customDueMillis!!,
+            StreakCalculator.epochDay(nowSnapshot)
+        )
+    } else {
+        customDueMillis
+    }
+
     val isGenericInferred = customDueMillis == null
     val wasAlreadyGenericToday = existingTask != null &&
         TaskType.fromNameOrDefault(existingTask.taskType) == TaskType.GENERIC &&
-        existingTask.scheduledEpochDay == StreakCalculator.epochDay(System.currentTimeMillis())
+        existingTask.scheduledEpochDay == StreakCalculator.epochDay(nowSnapshot)
     val genericLimitBlocked = isGenericInferred && !wasAlreadyGenericToday && genericTodayCount >= StreakCalculator.MAX_GENERIC_PER_DAY
+    val isPastDueBlocked = previewResolvedDue != null && previewResolvedDue <= nowSnapshot
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1164,29 +1167,11 @@ fun TaskEditorBottomSheet(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = if (isEditing) "Edit task" else "New task",
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = spec.textPrimary
-                )
-                if (isEditing && customDueMillis != null && onNagNow != null) {
-                    OutlinedButton(
-                        onClick = onNagNow,
-                        shape = RoundedCornerShape(50),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        modifier = Modifier.height(34.dp)
-                    ) {
-                        Icon(Icons.Rounded.NotificationsActive, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text("Nudge", style = MaterialTheme.typography.labelLarge)
-                    }
-                }
-            }
+            Text(
+                text = if (isEditing) "Edit task" else "New task",
+                style = MaterialTheme.typography.headlineSmall,
+                color = spec.textPrimary
+            )
 
             OutlinedTextField(
                 value = title,
@@ -1312,6 +1297,13 @@ fun TaskEditorBottomSheet(
                         color = spec.meltdownAccent
                     )
                 }
+                if (isPastDueBlocked) {
+                    Text(
+                        text = "Only future date and time can be selected",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = spec.meltdownAccent
+                    )
+                }
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1355,7 +1347,7 @@ fun TaskEditorBottomSheet(
                     }
                     onSave(title.trim(), resolvedDue, repeatRule, priority)
                 },
-                enabled = title.isNotBlank() && !genericLimitBlocked,
+                enabled = title.isNotBlank() && !genericLimitBlocked && !isPastDueBlocked,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = spec.primary,
                     contentColor = spec.onPrimary
@@ -1377,11 +1369,23 @@ fun TaskEditorBottomSheet(
     }
 
     if (showDatePicker) {
-        val localInitialDate = Instant.ofEpochMilli(customDueMillis ?: System.currentTimeMillis())
+        val todayLocalDate = LocalDate.now()
+        val rawInitialDate = Instant.ofEpochMilli(customDueMillis ?: System.currentTimeMillis())
             .atZone(ZoneId.systemDefault())
             .toLocalDate()
+        val localInitialDate = if (rawInitialDate.isBefore(todayLocalDate)) todayLocalDate else rawInitialDate
         val initialUtcMillis = localInitialDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
-        val dateState = rememberDatePickerState(initialSelectedDateMillis = initialUtcMillis)
+        val dateState = rememberDatePickerState(
+            initialSelectedDateMillis = initialUtcMillis,
+            selectableDates = object : SelectableDates {
+                override fun isSelectableDate(utcTimeMillis: Long): Boolean {
+                    val picked = Instant.ofEpochMilli(utcTimeMillis).atZone(ZoneOffset.UTC).toLocalDate()
+                    return !picked.isBefore(todayLocalDate)
+                }
+
+                override fun isSelectableYear(year: Int): Boolean = year >= todayLocalDate.year
+            }
+        )
         DatePickerDialog(
             onDismissRequest = { showDatePicker = false },
             confirmButton = {
@@ -1402,8 +1406,19 @@ fun TaskEditorBottomSheet(
     }
 
     if (showTimePicker) {
+        val nowMs = System.currentTimeMillis()
+        val defaultDueMs = if (repeatRule == RepeatRule.DAILY) {
+            val plusHour = nowMs + 60 * 60_000L
+            if (StreakCalculator.epochDay(plusHour) == StreakCalculator.epochDay(nowMs)) {
+                plusHour
+            } else {
+                minOf(nowMs + 10 * 60_000L, EscalationCalculator.endOfEpochDayMillis(StreakCalculator.epochDay(nowMs)) - 60_000L)
+            }
+        } else {
+            nowMs + 60 * 60_000L
+        }
         val initialCal = Calendar.getInstance().apply {
-            timeInMillis = customDueMillis ?: (System.currentTimeMillis() + 60 * 60_000L)
+            timeInMillis = customDueMillis ?: defaultDueMs
         }
         val timeState = rememberTimePickerState(
             initialHour = initialCal.get(Calendar.HOUR_OF_DAY),
