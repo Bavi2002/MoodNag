@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write  # needed to push the 'latest' tag and update GitHub Releases
+  contents: write  # needed to push the 'latest' tag and manage GitHub Releases
 
 concurrency:
   group: release-${{ github.ref }}
@@ -23,8 +23,6 @@ jobs:
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 15
 
       - name: Verify signing secrets
         env:
@@ -76,49 +74,28 @@ jobs:
             --key-pass "pass:$KEY_PASS" \
             --out MoodNag.apk \
             app/build/outputs/apk/release/app-release-unsigned.apk
-          "$SDK_DIR/build-tools/$BUILD_TOOLS_VERSION/apksigner" verify --verbose MoodNag.apk
+          "$SDK_DIR/build-tools/$BUILD_TOOLS_VERSION/apksigner" verify MoodNag.apk
           rm -f moodnag-release.jks
 
-      - name: Prepare release metadata
-        id: meta
+      - name: Replace older releases with single 'latest' release
         env:
-          CI_VERSION_CODE: ${{ github.run_number }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           VERSION_NAME=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
-          VERSION_CODE=$((1 + CI_VERSION_CODE))
-          SHA256=$(sha256sum MoodNag.apk | awk '{print $1}')
-          CHANGES=$(git log -n 10 --pretty=format:"- %s (\`%h\`)")
+          LATEST_COMMIT=$(git log -1 --pretty=%s)
+          NOTES=$(printf "Download **MoodNag.apk** below to install.\n\n**What's new:** %s" "$LATEST_COMMIT")
 
-          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
-          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          # Remove all existing releases and their tags so only one 'latest' release exists
+          for tag in $(gh release list --limit 100 --json tagName -q '.[].tagName'); do
+            gh release delete "$tag" --yes --cleanup-tag || true
+          done
 
-          {
-            echo "notes<<EOF"
-            echo "## MoodNag v${VERSION_NAME} (Build #${VERSION_CODE})"
-            echo ""
-            echo "Download **MoodNag.apk** below and tap to install or update."
-            echo ""
-            echo "### Recent Changes"
-            echo "$CHANGES"
-            echo ""
-            echo "### APK Checksum (SHA-256)"
-            echo "\`${SHA256}\`"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Move rolling 'latest' tag to current commit
-        run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -f latest HEAD
           git push -f origin latest
 
-      - name: Update GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: latest
-          name: "MoodNag v${{ steps.meta.outputs.version_name }} (Build #${{ steps.meta.outputs.version_code }})"
-          body: ${{ steps.meta.outputs.notes }}
-          files: MoodNag.apk
-          make_latest: true
-          generate_release_notes: false
+          gh release create latest MoodNag.apk \
+            --title "MoodNag v${VERSION_NAME}" \
+            --notes "$NOTES" \
+            --latest
