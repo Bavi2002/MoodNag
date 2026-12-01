@@ -4,18 +4,15 @@
 
 [![GitHub release](https://img.shields.io/github/v/release/Bavi2002/MoodNag?style=flat-square)](https://github.com/Bavi2002/MoodNag/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
-[![IzzyOnDroid](https://img.shields.io/endpoint?url=https://apt.izzysoft.de/fdroid/api/v1/shield/com.moodnag.app&style=flat-square)](https://apt.izzysoft.de/fdroid/index/apk/com.moodnag.app)
 
 ---
 
 ## Download
 
-| Channel | Link |
-|---------|------|
-| **GitHub Releases** (direct APK) | [Latest Release →](https://github.com/Bavi2002/MoodNag/releases/latest) |
-| **IzzyOnDroid** (F-Droid compatible) | [IzzyOnDroid Repo →](https://apt.izzysoft.de/fdroid/index/apk/com.moodnag.app) *(pending review)* |
+- **[Download Latest APK (`MoodNag.apk`) →](https://github.com/Bavi2002/MoodNag/releases/latest/download/MoodNag.apk)**
+- **[View GitHub Releases →](https://github.com/Bavi2002/MoodNag/releases/latest)**
 
-> **Install from GitHub:** Download the `.apk` from Releases, enable *Install from unknown sources* in your Android settings, then tap the file.
+> **How to install:** Download `MoodNag.apk`, allow *Install unknown apps* if prompted by Android, then tap the file to install or update.
 
 ---
 
@@ -28,12 +25,6 @@
 - 🏠 **Resizable home screen widget** — top 3 tasks, character emotion, streak, quick-add
 - 🎨 **Multiple themes** — Cyber Chaos, Aurora Dark, and more
 - 🔒 **Fully offline & private** — no account, no cloud, all data on-device
-
----
-
-## Screenshots
-
-<!-- Add screenshots here -->
 
 ---
 

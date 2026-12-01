@@ -13,7 +13,8 @@ android {
         applicationId = "com.moodnag.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
+        // Allow CI to pass an incrementing build number via -PversionCode=... for seamless APK updates
+        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 1
         versionName = "1.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
